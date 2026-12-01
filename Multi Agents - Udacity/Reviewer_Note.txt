@@ -1,0 +1,26 @@
+Reviewer Note
+Dear Student,
+
+Congratulations on successfully completing the Paper Company Sales Team project! 🎉🏆
+
+You made substantial improvements in project_starter.py, and the submitted system now clearly reflects a working smolagents-based multi-agent architecture. Your build_agent_team() function, @tool definitions, run_test_scenarios() evaluation, agent_workflow_diagram.png, and test_results.csv now line up well with the project goals: orchestrated delegation, tool-backed business logic, documented evaluation, and customer-ready responses.
+
+⭐ Strong smolagents implementation — you now import ToolCallingAgent, OpenAIServerModel, and tool, then build named agents such as inventory_agent, quoting_agent, sales_agent, and orchestrator in build_agent_team().
+⭐ Clear orchestration design — your orchestrator uses managed_agents=[inventory_agent, quoting_agent, sales_agent] and separates customer-facing coordination from tool execution, which matches the responsibilities shown in agent_workflow_diagram.png.
+⭐ Complete operational tool layer — tools such as check_item_availability, calculate_quote, process_order, restock_low_inventory, and get_financial_report wrap the starter helper functions instead of leaving the database work unconnected from the agents.
+⭐ Good evaluation evidence — test_results.csv documents all 20 sample requests, includes multiple cash-balance changes, multiple fulfilled or partially fulfilled requests, and declined lines with understandable reasons such as unsupported catalogue items or delivery constraints.
+⭐ Thoughtful reflection — Beavers_Choice_Report.docx explains why you separated quoting, inventory, sales finalization, orchestration, and business advising, and it identifies realistic improvements such as demand-aware restocking and substitution/negotiation.
+🚀 Additional Notes for Continued Growth
+
+🔬 Strengthen production reliability — Your handle_customer_request() already protects customers from raw exceptions, which is excellent. As a next step, consider adding structured internal logging around orchestrator.run(), process_order(), and restock_low_inventory() so that you can debug failures without exposing implementation details to the customer response.
+
+🧠 Make evaluation more auditable — Your ORDER_LOG and test_results.csv are already useful. For a production-style version, you could add columns such as fulfilled_line_count, declined_line_count, and decline_reasons_summary so that performance metrics can be computed directly without manually reading the response text.
+
+📚 Recommended Resources
+
+smolagents tool-calling agents guide(opens in a new tab) — This is directly relevant to your use of ToolCallingAgent, @tool, and managed worker agents.
+SQLAlchemy working with engines and connections(opens in a new tab) — Helpful for hardening the SQLite access patterns used by create_transaction, get_stock_level, and generate_financial_report.
+Python logging HOWTO(opens in a new tab) — Useful if you extend your current print()-based internal diagnostics into cleaner logs for agent/tool failures.
+OWASP guidance on error handling(opens in a new tab) — Supports your current design choice to avoid exposing internal errors in customer-facing responses.
+Google People + AI Guidebook: Explainability and trust(opens in a new tab) — Relevant to your customer-response design, especially explaining discounts, delivery constraints, and unfulfilled items in plain language.
+Excellent work — congratulations, and stay Udacious! 💪
