@@ -588,32 +588,608 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
 ########################
 ########################
 
+"""
+Beaver's Choice Paper Company - Multi-Agent Quoting & Ordering System
+=====================================================================
 
-# Set up and load your env parameters and instantiate your model.
+Framework : smolagents (ToolCallingAgent + managed_agents)
+Agents    : 5 (the allowed maximum)
+
+    1. Orchestrator      - reads the customer request, delegates, writes the final reply
+    2. Inventory Agent   - stock checks, supplier lead times, proactive restocking
+    3. Quoting Agent     - quote history lookup, bulk-discount pricing
+    4. Sales Agent       - cash check, order finalisation (the only agent that records sales)
+    5. Business Advisor  - end-of-run financial analysis and recommendations
+
+WHERE TO FIND EVERYTHING IN THIS FILE
+    Tools (smolagents @tool) : check_item_availability, get_inventory_overview, restock_low_inventory,
+                               lookup_quote_history, calculate_quote, check_cash_position,
+                               process_order, get_financial_report
+    Agents (ToolCallingAgent): built in build_agent_team() -> inventory_agent, quoting_agent,
+                               sales_agent, business_advisor, orchestrator (managed_agents=[...])
+    Evaluation               : run_test_scenarios() calls handle_customer_request() -> orchestrator.run()
+                               for every row of quote_requests_sample.csv and writes test_results.csv
+    Helper functions used    : create_transaction, get_all_inventory, get_stock_level,
+                               get_supplier_delivery_date, get_cash_balance,
+                               generate_financial_report, search_quote_history
+
+Design principle: every business rule (name matching, discount tiers, cash
+reserve, delivery feasibility) lives in plain, deterministic Python functions.
+The LLM agents decide WHICH tool to call and write the customer-facing
+explanation, but they never do arithmetic or invent prices.
+"""
+
+import json
+import re
+import difflib
+
+# ---------------------------------------------------------------------------
+# 1. CONFIGURATION
+# ---------------------------------------------------------------------------
+
+dotenv.load_dotenv()
+
+MODEL_ID = "gpt-4o-mini"                                  # budget-friendly model
+API_BASE = "https://openai.vocareum.com/v1"               # Vocareum OpenAI proxy
+
+# Business rules (documented in the report)
+WHOLESALE_COST_FACTOR = 0.60      # supplier charges 60% of the catalogue unit price
+RESTOCK_TARGET_MULTIPLIER = 2     # proactive restock tops items up to 2x their minimum level
+MAX_CASH_SHARE_PER_ORDER = 0.50   # one order may commit at most 50% of cash to supplier purchases
+MAX_CASH_SHARE_PER_RESTOCK = 0.30 # proactive restocking may commit at most 30% of cash per run
+SHIPPING_DAYS_TO_CUSTOMER = 1     # days from "goods on hand" to customer delivery
+SHEETS_PER_REAM = 500
+
+# Bulk-discount tiers: (minimum total units in the order, discount rate)
+DISCOUNT_TIERS = [(5000, 0.15), (1000, 0.12), (500, 0.10), (100, 0.05), (0, 0.0)]
+
+# Catalogue lookup keyed by exact item name
+CATALOG: Dict[str, Dict] = {item["item_name"]: item for item in paper_supplies}
+
+# Audit trail of every order decision, used to enrich test_results.csv
+ORDER_LOG: List[Dict] = []
 
 
-"""Set up tools for your agents to use, these should be methods that combine the database functions above
- and apply criteria to them to ensure that the flow of the system is correct."""
+# ---------------------------------------------------------------------------
+# 2. DETERMINISTIC HELPERS (no LLM involved)
+# ---------------------------------------------------------------------------
 
+_SYNONYMS = {
+    "colorful": "colored", "colourful": "colored", "coloured": "colored",
+    "color": "colored", "colors": "colored", "colour": "colored",
+    "printer": "copy", "printing": "copy", "board": "poster", "boards": "poster",
+}
+_STOPWORDS = {
+    "sheet", "sheets", "of", "in", "a", "an", "the", "and", "for", "with", "high",
+    "quality", "various", "assorted", "white", "sturdy", "size", "sized", "roll",
+    "rolls", "ream", "reams", "pack", "packet", "packets", "box", "boxes",
+    "biodegradable", "paper", "inch", "inches", "heavy", "type", "lb",
+}
+_UNSUPPORTED_SIZES = {"a0", "a1", "a2", "a3", "a5", "a6", "b4", "b5"}
+_WEAK_TOKENS = {"colored", "a4"}   # modifiers that should not outweigh the product noun
+
+
+def _normalise_tokens(text_value: str) -> List[str]:
+    """Lower-case, strip punctuation, apply synonyms and naive singularisation."""
+    text_value = text_value.lower()
+    # "in various/assorted colors" is a modifier, not a product type
+    text_value = re.sub(r"\(?\b(in )?(various|assorted|multiple)( \w+)? colou?rs?\b\)?", " ", text_value)
+    text_value = re.sub(r"24\"?\s*x\s*36\"?", "24x36", text_value)
+    text_value = re.sub(r"[^a-z0-9x\. ]", " ", text_value)
+    tokens = []
+    for token in text_value.split():
+        token = _SYNONYMS.get(token, token)
+        if token.endswith("s") and not token.endswith("ss") and len(token) > 3:
+            token = token[:-1]
+        tokens.append(_SYNONYMS.get(token, token))
+    return tokens
+
+
+def _distinctive_tokens(tokens: List[str]) -> List[str]:
+    """Keep only tokens that help tell products apart (drop filler and bare numbers)."""
+    distinctive = []
+    for token in tokens:
+        if token in _STOPWORDS or re.fullmatch(r"[\d\.]+", token) or token in distinctive:
+            continue
+        distinctive.append(token)
+    return distinctive
+
+
+def _token_weight(token: str) -> float:
+    return 0.5 if token in _WEAK_TOKENS else 1.0
+
+
+def resolve_catalog_item(description: str) -> Dict:
+    """
+    Map a free-text product description (e.g. 'A4 glossy paper') to an exact catalogue item.
+
+    Returns a dict with 'item_name' (or None) and, when no match is found, a
+    customer-safe 'reason'.  Unsupported paper sizes (A3, A5, ...) are rejected on
+    purpose: the catalogue only lists a single size per paper type.
+    """
+    query_tokens = _distinctive_tokens(_normalise_tokens(description))
+    if not query_tokens:
+        return {"item_name": None, "reason": "the item description was not specific enough to identify a product"}
+    if any(token in _UNSUPPORTED_SIZES for token in query_tokens):
+        return {"item_name": None, "reason": "that paper size is not part of our current catalogue"}
+
+    # The head noun is the last non-size word ("glossy" in "glossy A4 paper")
+    head_candidates = [t for t in query_tokens if t != "a4"] or query_tokens
+    head_token = head_candidates[-1]
+
+    best_score, best_name = 0.0, None
+    for item_name in CATALOG:
+        item_tokens = _distinctive_tokens(_normalise_tokens(item_name))
+        overlap = [t for t in query_tokens if t in item_tokens]
+        if not overlap:
+            continue
+        query_weight = sum(_token_weight(t) + (0.5 if t == head_token else 0) for t in query_tokens)
+        overlap_weight = sum(_token_weight(t) + (0.5 if t == head_token else 0) for t in overlap)
+        item_weight = sum(_token_weight(t) for t in item_tokens)
+        item_overlap_weight = sum(_token_weight(t) for t in overlap)
+        score = overlap_weight / query_weight + item_overlap_weight / item_weight
+        if "24x36" in query_tokens and "24x36" in item_tokens:
+            score += 1.0
+        if score > best_score + 1e-9:          # strict '>' keeps catalogue order on ties
+            best_score, best_name = score, item_name
+
+    if best_name is None or best_score < 1.0:
+        return {"item_name": None, "reason": "this product is not part of our current catalogue"}
+    return {"item_name": best_name, "reason": ""}
+
+
+def _to_iso_date(value: Union[str, datetime, None]) -> str:
+    """Normalise many date spellings to YYYY-MM-DD ('' when unparseable)."""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    parsed = pd.to_datetime(str(value), errors="coerce")
+    return "" if pd.isna(parsed) else parsed.strftime("%Y-%m-%d")
+
+
+def _parse_order_lines(order_lines: Union[list, str]) -> List[Dict]:
+    """
+    Accept a list (or JSON string) of {'description': str, 'quantity': int} and return
+    clean dicts.  Tolerates the alternative keys 'item' / 'item_name' / 'qty'.
+    """
+    if isinstance(order_lines, str):
+        try:
+            order_lines = json.loads(order_lines)
+        except json.JSONDecodeError:
+            return []
+    cleaned = []
+    for line in order_lines or []:
+        if not isinstance(line, dict):
+            continue
+        description = line.get("description") or line.get("item_name") or line.get("item") or ""
+        try:
+            quantity = int(float(line.get("quantity", line.get("qty", 0))))
+        except (TypeError, ValueError):
+            quantity = 0
+        cleaned.append({"description": str(description), "quantity": quantity})
+    return cleaned
+
+
+def current_stock(item_name: str, as_of_date: str) -> int:
+    """Units on hand for one item (wraps get_stock_level)."""
+    stock_df = get_stock_level(item_name, as_of_date)
+    return int(stock_df["current_stock"].iloc[0])
+
+
+def bulk_discount_rate(total_units: int) -> float:
+    """Return the bulk-discount rate for an order with `total_units` units."""
+    for minimum_units, rate in DISCOUNT_TIERS:
+        if total_units >= minimum_units:
+            return rate
+    return 0.0
+
+
+def supplier_cost(item_name: str, units: int) -> float:
+    """What the supplier charges us for `units` of `item_name`."""
+    return round(CATALOG[item_name]["unit_price"] * WHOLESALE_COST_FACTOR * units, 2)
+
+
+def customer_delivery_date(request_date: str, shortfall_units: int) -> str:
+    """
+    Date the customer receives a line.  In-stock lines ship after SHIPPING_DAYS_TO_CUSTOMER;
+    lines needing a supplier restock wait for get_supplier_delivery_date first.
+    """
+    if shortfall_units > 0:
+        goods_on_hand = get_supplier_delivery_date(request_date, shortfall_units)
+    else:
+        goods_on_hand = request_date
+    arrival = datetime.fromisoformat(goods_on_hand) + timedelta(days=SHIPPING_DAYS_TO_CUSTOMER)
+    return arrival.strftime("%Y-%m-%d")
+
+
+def assess_line(description: str, quantity: int, request_date: str, deadline: str,
+                cash_available_for_restock: float) -> Dict:
+    """
+    Decide whether ONE order line can be fulfilled.  Read-only: nothing is written.
+
+    Checks, in order: catalogue match -> valid quantity -> stock on hand ->
+    supplier lead time vs. the customer's deadline -> cash available for the restock.
+    """
+    assessment = {"description": description, "quantity": quantity, "item_name": None,
+                  "feasible": False, "stock_on_hand": 0, "shortfall": 0,
+                  "restock_cost": 0.0, "delivery_date": "", "reason": ""}
+
+    match = resolve_catalog_item(description)
+    if match["item_name"] is None:
+        assessment["reason"] = match["reason"]
+        return assessment
+    item_name = match["item_name"]
+    assessment["item_name"] = item_name
+
+    if quantity <= 0:
+        assessment["reason"] = "the requested quantity was missing or invalid"
+        return assessment
+
+    stock = current_stock(item_name, request_date)
+    shortfall = max(0, quantity - stock)
+    delivery_date = customer_delivery_date(request_date, shortfall)
+    assessment.update({"stock_on_hand": stock, "shortfall": shortfall, "delivery_date": delivery_date})
+
+    if deadline and delivery_date > deadline:
+        assessment["reason"] = (f"our supplier cannot restock this quantity in time; the earliest "
+                                f"delivery would be {delivery_date}, after your requested date of {deadline}")
+        return assessment
+
+    restock_cost = supplier_cost(item_name, shortfall) if shortfall else 0.0
+    if restock_cost > cash_available_for_restock:
+        assessment["reason"] = "this quantity is larger than we can responsibly source for a single order right now"
+        return assessment
+
+    assessment.update({"feasible": True, "restock_cost": restock_cost})
+    return assessment
+
+
+def price_lines(feasible_lines: List[Dict]) -> Dict:
+    """Apply list prices and the bulk-discount tier to a set of feasible lines."""
+    total_units = sum(line["quantity"] for line in feasible_lines)
+    discount_rate = bulk_discount_rate(total_units)
+    priced = []
+    for line in feasible_lines:
+        list_subtotal = CATALOG[line["item_name"]]["unit_price"] * line["quantity"]
+        priced.append({**line,
+                       "unit_price": CATALOG[line["item_name"]]["unit_price"],
+                       "list_subtotal": round(list_subtotal, 2),
+                       "final_subtotal": round(list_subtotal * (1 - discount_rate), 2)})
+    return {"total_units": total_units,
+            "discount_rate": discount_rate,
+            "list_total": round(sum(l["list_subtotal"] for l in priced), 2),
+            "final_total": round(sum(l["final_subtotal"] for l in priced), 2),
+            "lines": priced}
+
+
+# ---------------------------------------------------------------------------
+# 3. TOOLS  (smolagents @tool functions, grouped by the agent that owns them)
+# ---------------------------------------------------------------------------
+from smolagents import ToolCallingAgent, OpenAIServerModel, tool
 
 # Tools for inventory agent
+# ---- Inventory Agent tools -------------------------------------------------
+
+@tool
+def check_item_availability(description: str, quantity: int, request_date: str, delivery_deadline: str = "") -> str:
+    """
+    Check whether ONE requested item can be supplied: catalogue match, stock on hand,
+    and (if stock is short) whether the supplier can restock before the deadline.
+
+    Args:
+        description: Customer's wording for the item, e.g. 'A4 glossy paper'.
+        quantity: Units requested (1 ream = 500 sheets; boxes/packets/rolls without a stated pack size = 1 unit each).
+        request_date: Date of the request, YYYY-MM-DD.
+        delivery_deadline: Customer's required delivery date, YYYY-MM-DD, or empty if none was given.
+    """
+    request_date = _to_iso_date(request_date)
+    deadline = _to_iso_date(delivery_deadline)
+    cash = get_cash_balance(request_date)
+    result = assess_line(description, int(quantity), request_date, deadline, cash * MAX_CASH_SHARE_PER_ORDER)
+    # restock_cost is internal and must not reach customer-facing text
+    result.pop("restock_cost", None)
+    return json.dumps(result)
+
+
+@tool
+def get_inventory_overview(request_date: str) -> str:
+    """
+    Return a snapshot of every item currently in stock (item name -> units).
+
+    Args:
+        request_date: Snapshot date, YYYY-MM-DD.
+    """
+    snapshot = get_all_inventory(_to_iso_date(request_date))
+    return json.dumps({name: int(units) for name, units in snapshot.items()})
+
+
+@tool
+def restock_low_inventory(request_date: str) -> str:
+    """
+    Proactive reorder: for every stocked item below its minimum level, order enough from
+    the supplier to reach twice the minimum, as long as cash allows.  Writes 'stock_orders'.
+
+    Args:
+        request_date: Date the reorder is placed, YYYY-MM-DD.
+    """
+    request_date = _to_iso_date(request_date)
+    inventory_df = pd.read_sql("SELECT item_name, min_stock_level FROM inventory", db_engine)
+    snapshot = get_all_inventory(request_date)
+    budget = get_cash_balance(request_date) * MAX_CASH_SHARE_PER_RESTOCK
+    reorders, skipped = [], []
+
+    for _, row in inventory_df.iterrows():
+        item_name, minimum = row["item_name"], int(row["min_stock_level"])
+        stock = int(snapshot.get(item_name, 0))
+        if stock >= minimum:
+            continue
+        order_units = minimum * RESTOCK_TARGET_MULTIPLIER - stock
+        cost = supplier_cost(item_name, order_units)
+        if cost > budget:
+            skipped.append({"item_name": item_name, "reason": "insufficient cash budget for restock"})
+            continue
+        create_transaction(item_name, "stock_orders", order_units, cost, request_date)
+        budget -= cost
+        reorders.append({"item_name": item_name, "units_ordered": order_units,
+                         "expected_arrival": get_supplier_delivery_date(request_date, order_units)})
+    return json.dumps({"reorders_placed": reorders, "reorders_skipped": skipped})
 
 
 # Tools for quoting agent
+# ---- Quoting Agent tools ---------------------------------------------------
+
+@tool
+def lookup_quote_history(keywords: list) -> str:
+    """
+    Find similar past quotes to anchor pricing and wording.
+
+    Args:
+        keywords: One to three short search terms, e.g. ['cardstock', 'ceremony'].
+    """
+    seen, matches = set(), []
+    for keyword in (keywords or [])[:3]:
+        # search_quote_history ANDs its terms, so query one keyword at a time and merge
+        for quote in search_quote_history([str(keyword)], limit=3):
+            key = (quote["original_request"], quote["total_amount"])
+            if key not in seen:
+                seen.add(key)
+                matches.append({"job_type": quote["job_type"], "event_type": quote["event_type"],
+                                "order_size": quote["order_size"], "past_total": quote["total_amount"],
+                                "past_explanation": str(quote["quote_explanation"])[:200]})
+    return json.dumps(matches[:5])
 
 
-# Tools for ordering agent
+@tool
+def calculate_quote(order_lines: list, request_date: str, delivery_deadline: str = "") -> str:
+    """
+    Build an itemised quote with the bulk discount applied.  Lines the company cannot supply
+    are listed separately with a customer-safe reason.  Nothing is recorded in the database.
+
+    Args:
+        order_lines: List of objects like {"description": "A4 glossy paper", "quantity": 200}.
+        request_date: Date of the request, YYYY-MM-DD.
+        delivery_deadline: Customer's required delivery date, YYYY-MM-DD, or empty.
+    """
+    request_date = _to_iso_date(request_date)
+    deadline = _to_iso_date(delivery_deadline)
+    lines = _parse_order_lines(order_lines)
+    cash = get_cash_balance(request_date)
+
+    feasible, unavailable = [], []
+    remaining_budget = cash * MAX_CASH_SHARE_PER_ORDER
+    for line in lines:
+        assessment = assess_line(line["description"], line["quantity"], request_date, deadline, remaining_budget)
+        if assessment["feasible"]:
+            remaining_budget -= assessment["restock_cost"]
+            feasible.append(assessment)
+        else:
+            unavailable.append({"description": line["description"], "reason": assessment["reason"]})
+
+    pricing = price_lines(feasible) if feasible else {"total_units": 0, "discount_rate": 0.0,
+                                                      "list_total": 0.0, "final_total": 0.0, "lines": []}
+    quote_lines = [{"item": l["item_name"], "quantity": l["quantity"], "unit_price": l["unit_price"],
+                    "line_total_after_discount": l["final_subtotal"], "delivery_date": l["delivery_date"]}
+                   for l in pricing["lines"]]
+    return json.dumps({
+        "quote_lines": quote_lines,
+        "bulk_discount_percent": round(pricing["discount_rate"] * 100),
+        "total_units": pricing["total_units"],
+        "list_total": pricing["list_total"],
+        "quote_total": pricing["final_total"],
+        "cannot_supply": unavailable,
+        "discount_rule": "5% from 100 units, 10% from 500, 12% from 1,000, 15% from 5,000 (total units in the order)",
+    })
 
 
-# Set up your agents and create an orchestration agent that will manage them.
+# Tools for ordering / sales agent
+# ---- Sales Agent tools -----------------------------------------------------
+
+@tool
+def check_cash_position(request_date: str) -> str:
+    """
+    Report the company's cash balance and whether it is healthy enough to take on large orders.
+
+    Args:
+        request_date: Date to evaluate, YYYY-MM-DD.
+    """
+    cash = get_cash_balance(_to_iso_date(request_date))
+    return json.dumps({"cash_balance": round(cash, 2), "healthy_for_large_orders": cash > 5000})
 
 
-# Run your test scenarios by writing them here. Make sure to keep track of them.
+@tool
+def process_order(order_lines: list, request_date: str, delivery_deadline: str = "") -> str:
+    """
+    Finalise an order.  Each line is fulfilled only if it is in the catalogue and stock (or a
+    supplier restock) can meet the deadline within the cash limits.  For fulfilled lines this
+    records any supplier purchase ('stock_orders') and the customer sale ('sales').
+    Lines that cannot be fulfilled are declined with a reason; the rest still go through.
+
+    Args:
+        order_lines: List of objects like {"description": "A4 glossy paper", "quantity": 200}.
+        request_date: Date of the request, YYYY-MM-DD.
+        delivery_deadline: Customer's required delivery date, YYYY-MM-DD, or empty.
+    """
+    request_date = _to_iso_date(request_date)
+    deadline = _to_iso_date(delivery_deadline)
+    lines = _parse_order_lines(order_lines)
+
+    # 1) Assess every line first (read-only) so the whole decision is consistent
+    remaining_budget = get_cash_balance(request_date) * MAX_CASH_SHARE_PER_ORDER
+    feasible, declined = [], []
+    for line in lines:
+        assessment = assess_line(line["description"], line["quantity"], request_date, deadline, remaining_budget)
+        if assessment["feasible"]:
+            remaining_budget -= assessment["restock_cost"]
+            feasible.append(assessment)
+        else:
+            declined.append({"description": line["description"], "reason": assessment["reason"]})
+
+    # 2) Nothing feasible -> decline the whole order
+    if not feasible:
+        outcome = {"status": "declined", "fulfilled_lines": [], "declined_lines": declined,
+                   "order_total": 0.0, "delivery_date": ""}
+        ORDER_LOG.append({**outcome, "request_date": request_date})
+        return json.dumps(outcome)
+
+    # 3) Price the feasible lines, then write the transactions
+    pricing = price_lines(feasible)
+    for line in pricing["lines"]:
+        if line["shortfall"] > 0:
+            create_transaction(line["item_name"], "stock_orders", line["shortfall"], line["restock_cost"], request_date)
+        create_transaction(line["item_name"], "sales", line["quantity"], line["final_subtotal"], request_date)
+
+    outcome = {
+        "status": "fulfilled" if not declined else "partially_fulfilled",
+        "fulfilled_lines": [{"item": l["item_name"], "quantity": l["quantity"],
+                             "line_total_after_discount": l["final_subtotal"],
+                             "delivery_date": l["delivery_date"]} for l in pricing["lines"]],
+        "declined_lines": declined,
+        "bulk_discount_percent": round(pricing["discount_rate"] * 100),
+        "order_total": pricing["final_total"],
+        "delivery_date": max(l["delivery_date"] for l in pricing["lines"]),
+    }
+    ORDER_LOG.append({**outcome, "request_date": request_date})
+    return json.dumps(outcome)
+
+
+# Tools for business advisor agent
+# ---- Business Advisor tools ------------------------------------------------
+
+@tool
+def get_financial_report(as_of_date: str) -> str:
+    """
+    Return the company's financial report: cash, inventory value, total assets,
+    top-selling products and the lowest-stock items.
+
+    Args:
+        as_of_date: Report date, YYYY-MM-DD.
+    """
+    report = generate_financial_report(_to_iso_date(as_of_date))
+    lowest = sorted(report["inventory_summary"], key=lambda r: r["stock"])[:5]
+    return json.dumps({
+        "cash_balance": round(report["cash_balance"], 2),
+        "inventory_value": round(report["inventory_value"], 2),
+        "total_assets": round(report["total_assets"], 2),
+        "top_selling_products": report["top_selling_products"],
+        "lowest_stock_items": [{"item": r["item_name"], "stock": int(r["stock"])} for r in lowest],
+    }, default=float)
+
+
+# ---------------------------------------------------------------------------
+# 4. AGENTS
+# ---------------------------------------------------------------------------
+
+# Set up your agents and create an orchestration agent
+def build_agent_team() -> ToolCallingAgent:
+    """Create the five agents and return the orchestrator (which manages the workers)."""
+    api_key = os.getenv("UDACITY_OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("UDACITY_OPENAI_API_KEY is missing - add it to your .env file.")
+    try:
+        model = OpenAIServerModel(model_id=MODEL_ID, api_base=API_BASE, api_key=api_key)
+    except ImportError:
+        # openai extra not installed -> fall back to LiteLLM (pip install "smolagents[litellm]")
+        from smolagents import LiteLLMModel
+        model = LiteLLMModel(model_id=f"openai/{MODEL_ID}", api_base=API_BASE, api_key=api_key)
+
+    inventory_agent = ToolCallingAgent(
+        tools=[check_item_availability, get_inventory_overview, restock_low_inventory],
+        model=model, name="inventory_agent", max_steps=8,
+        description=("Checks catalogue match, stock levels and supplier lead times for requested items, "
+                     "and places proactive restock orders. Give it the item lines, request date and deadline."),
+        instructions=("You are the inventory specialist. Use check_item_availability once per requested item. "
+                      "Use restock_low_inventory only when asked to restock. Reply with a short factual summary "
+                      "per item (available / needs restock / cannot supply and why). Never mention costs."),
+    )
+    quoting_agent = ToolCallingAgent(
+        tools=[lookup_quote_history, calculate_quote],
+        model=model, name="quoting_agent", max_steps=8,
+        description=("Produces an itemised quote with bulk discount for order lines. Give it the lines "
+                     "(description + quantity), request date and delivery deadline."),
+        instructions=("You are the quoting specialist. Call lookup_quote_history with 1-3 keywords from the "
+                      "request for context, then call calculate_quote ONCE with the exact lines. Report the quote "
+                      "exactly as returned (never change a price) and explain the discount tier. Never mention "
+                      "cost or margin."),
+    )
+    sales_agent = ToolCallingAgent(
+        tools=[check_cash_position, process_order],
+        model=model, name="sales_agent", max_steps=8,
+        description=("Finalises customer orders and records the transactions. Give it the same lines, request "
+                     "date and delivery deadline that were quoted."),
+        instructions=("You finalise sales. Call check_cash_position, then call process_order ONCE with the exact "
+                      "lines. Report status, fulfilled lines, declined lines with reasons, total and delivery date "
+                      "exactly as returned. Never mention cash balances."),
+    )
+    business_advisor = ToolCallingAgent(
+        tools=[get_financial_report, get_inventory_overview],
+        model=model, name="business_advisor", max_steps=6,
+        description="Analyses financial results and recommends operational improvements.",
+        instructions=("You are a business advisor for a paper company. Read the report, then give 3-5 concrete, "
+                      "numbers-backed recommendations on pricing, restocking and product range."),
+    )
+
+    orchestrator = ToolCallingAgent(
+        tools=[], model=model, name="orchestrator", max_steps=14,
+        managed_agents=[inventory_agent, quoting_agent, sales_agent],
+        instructions=(
+            "You are the customer-facing orchestrator for Beaver's Choice Paper Company.\n"
+            "For each request:\n"
+            "1. Extract the items as lines of {description, quantity} and the delivery deadline (YYYY-MM-DD). "
+            "Convert reams to sheets (1 ream = 500 sheets). Boxes/packets/rolls with no stated pack size count as 1 unit each. "
+            "Use the request date given in the message.\n"
+            "2. Ask inventory_agent to check availability of the lines.\n"
+            "3. Ask quoting_agent for a quote for the same lines.\n"
+            "4. Ask sales_agent to finalise the order with the same lines.\n"
+            "5. Ask inventory_agent to restock low inventory for the request date.\n"
+            "6. Write the final customer reply: greeting, itemised fulfilled lines with quantities and prices, "
+            "the bulk discount and why it applies, order total, expected delivery date, and for every item we "
+            "could not supply a clear, polite reason and (if sensible) an alternative.\n"
+            "Rules: base every number on tool output, never invent prices. Never reveal costs, margins, cash "
+            "balances, internal errors or personal data. If nothing can be supplied, say so and explain why."
+        ),
+    )
+    orchestrator.business_advisor = business_advisor   # run separately after all requests
+    return orchestrator
+
+
+def handle_customer_request(orchestrator: ToolCallingAgent, request_text: str) -> str:
+    """Run one customer request through the team; never leak internal errors to the customer."""
+    try:
+        return str(orchestrator.run(request_text, reset=True))
+    except Exception as error:                                # noqa: BLE001
+        print(f"[internal] agent run failed: {error}")
+        return ("We're sorry - we couldn't complete your request right now. "
+                "Please resend it and our team will follow up promptly.")
+
+
+# ---------------------------------------------------------------------------
+# 5. EVALUATION
+# ---------------------------------------------------------------------------
 
 def run_test_scenarios():
-    
     print("Initializing Database...")
-    init_database()
+    init_database(db_engine)
     try:
         quote_requests_sample = pd.read_csv("quote_requests_sample.csv")
         quote_requests_sample["request_date"] = pd.to_datetime(
@@ -631,13 +1207,7 @@ def run_test_scenarios():
     current_cash = report["cash_balance"]
     current_inventory = report["inventory_value"]
 
-    ############
-    ############
-    ############
-    # INITIALIZE YOUR MULTI AGENT SYSTEM HERE
-    ############
-    ############
-    ############
+    orchestrator = build_agent_team()
 
     results = []
     for idx, row in quote_requests_sample.iterrows():
@@ -652,15 +1222,11 @@ def run_test_scenarios():
         # Process request
         request_with_date = f"{row['request']} (Date of request: {request_date})"
 
-        ############
-        ############
-        ############
-        # USE YOUR MULTI AGENT SYSTEM TO HANDLE THE REQUEST
-        ############
-        ############
-        ############
-
-        # response = call_your_multi_agent_system(request_with_date)
+        orders_before = len(ORDER_LOG)
+        response = handle_customer_request(orchestrator, request_with_date)
+        new_orders = ORDER_LOG[orders_before:]
+        order_status = new_orders[-1]["status"] if new_orders else "no_order_recorded"
+        order_total = new_orders[-1]["order_total"] if new_orders else 0.0
 
         # Update state
         report = generate_financial_report(request_date)
@@ -668,6 +1234,7 @@ def run_test_scenarios():
         current_inventory = report["inventory_value"]
 
         print(f"Response: {response}")
+        print(f"Order status: {order_status}")
         print(f"Updated Cash: ${current_cash:.2f}")
         print(f"Updated Inventory: ${current_inventory:.2f}")
 
@@ -677,6 +1244,8 @@ def run_test_scenarios():
                 "request_date": request_date,
                 "cash_balance": current_cash,
                 "inventory_value": current_inventory,
+                "order_status": order_status,
+                "order_total": order_total,
                 "response": response,
             }
         )
@@ -689,6 +1258,15 @@ def run_test_scenarios():
     print("\n===== FINAL FINANCIAL REPORT =====")
     print(f"Final Cash: ${final_report['cash_balance']:.2f}")
     print(f"Final Inventory: ${final_report['inventory_value']:.2f}")
+
+    # Business advisor reviews the whole run (stand-out feature)
+    try:
+        advice = orchestrator.business_advisor.run(
+            f"Review the company's position as of {final_date} and recommend improvements.")
+        print("\n===== BUSINESS ADVISOR =====")
+        print(advice)
+    except Exception as e:                                    # noqa: BLE001
+        print(f"[internal] advisor failed: {e}")
 
     # Save results
     pd.DataFrame(results).to_csv("test_results.csv", index=False)
