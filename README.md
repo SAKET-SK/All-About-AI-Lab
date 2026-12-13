@@ -16,15 +16,16 @@ Folders and their contents:
 8) Gen AI :- Course notes from Google Prompt Engineering Course with Vertex AI.
 9) Harness Engineering with Claude :- 1 of 4 courses, part of Nano-degree program "AI Engineering with Claude" on Udacity. Has all notes and code part.
 10) LLM & RAG :- All notes and exercises from the Udacity Course for LLM and RAG, covering the basics.
-11) Natural Language Processing :- All notes and exercises from the Udacity Course for Natural Language Processing.
-12) Practice Lab 1 :- For the introductory purpose, make a machine learning model which is supposed to predict who survived during the titanic shipwreck. (College Assignment)
-13) Lab 1 :- Build your first Neural Network to predict house prices with Keras. (College Assignment)
-14) Lab 2 :- The EMNIST dataset is a set of handwritten character digits derived from the NIST Special Database 19 and converted to a 28x28 pixel image format and dataset structure that directly matches the MNIST dataset. Use Tensorflow to predict the pixelated alphabet and show its accuracy. (College Assignment)
-15) Lab 3 :- Implement basic logic gates using Hebbnet neural networks. (College Assignment)
-16) Lab 4 :- Implement Zipf's Law of Length, Law of Meanings and Heap Law. (College Assignment)
-17) Lab 5 :- Text classification for Sentimental analysis using KNN. Note: Use twitter data. (College Assignment)
-18) Lab 6 :- Case Study :- Sentiment Analysis via Reviews. (College Assignment)
-19) The Project :- A big agentic capstone project. (RAG + MCP + AI Agents) ; ongoing.....
-20) agents :- a folder for the LangGraph project files - the leave management project ; subject to improvement
+11) Lab 1 :- Build your first Neural Network to predict house prices with Keras. (College Assignment)
+12) Lab 2 :- The EMNIST dataset is a set of handwritten character digits derived from the NIST Special Database 19 and converted to a 28x28 pixel image format and dataset structure that directly matches the MNIST dataset. Use Tensorflow to predict the pixelated alphabet and show its accuracy. (College Assignment)
+13) Lab 3 :- Implement basic logic gates using Hebbnet neural networks. (College Assignment)
+14) Lab 4 :- Implement Zipf's Law of Length, Law of Meanings and Heap Law. (College Assignment)
+15) Lab 5 :- Text classification for Sentimental analysis using KNN. Note: Use twitter data. (College Assignment)
+16) Lab 6 :- Case Study :- Sentiment Analysis via Reviews. (College Assignment)
+17) Multi Agents - Udacity :- A course of Udacity having collection of Assignments for Multi Agent course.
+18) Natural Language Processing :- All notes and exercises from the Udacity Course for Natural Language Processing.
+19) Practice Lab 1 :- For the introductory purpose, make a machine learning model which is supposed to predict who survived during the titanic shipwreck. (College Assignment)
+20) The Project :- A big agentic capstone project. (RAG + MCP + AI Agents) ; ongoing.....
+21) agents :- a folder for the LangGraph project files - the leave management project ; subject to improvement
 
 Link to the blog where I document more such notes : https://learnaimldswithsk.hashnode.dev/
